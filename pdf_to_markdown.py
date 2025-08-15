@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 """
-Local PDF OCR to Markdown (Obsidian-friendly)
+PDF to Markdown Converter (Obsidian-friendly)
 
 - Scans an inbox directory for PDFs
-- Rasterizes pages at 300 DPI via pdf2image (requires Poppler installed and on PATH)
-- Uses EasyOCR to extract text with a 1-page language probe between English and Hungarian
-- Writes one Markdown per PDF into processed/ with YAML frontmatter and per-page sections
-- Supports resume/appending missing pages
+- Converts PDFs to Markdown using EasyOCR or Docling engines
+- Automatic language detection between English and Hungarian
+- Writes one Markdown per PDF into processed/ with YAML frontmatter
+- Supports resume/appending missing pages (EasyOCR only)
 - Moves processed PDFs to processed/ after success
 - Logs plain text events to logs/run.log
 
 Usage example:
-  python ocrmd.py --inbox inbox --processed processed --failed failed --dpi 300 --workers 4 --gpu auto --resume --log logs/run.log --probe-pages 1
+  python pdf_to_markdown.py --engine docling --device mps --image-export-mode placeholder --table-extraction-mode accurate
 
 Dependencies:
-  - torch (CPU ok; CUDA optional)
-  - easyocr
-  - pdf2image (requires system Poppler: brew install poppler)
+  - For EasyOCR: torch, easyocr, pdf2image (requires system Poppler: brew install poppler)
+  - For Docling: docling, pypdfium2
 """
 import argparse
 import concurrent.futures
@@ -93,42 +92,42 @@ class Config:
 # -----------------------------
 # Utilities
 # -----------------------------
-TS_FMT = "%Y-%m-%dT%H:%M:%S%z"
+TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 
 
 def now_iso() -> str:
     # Use local time per user's environment
-    return dt.datetime.now().astimezone().strftime(TS_FMT)
+    return dt.datetime.now().astimezone().strftime(TIMESTAMP_FORMAT)
 
 
-def log_line(cfg: Config, message: str) -> None:
-    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+def log_message(config: Config, message: str) -> None:
+    config.logs_dir.mkdir(parents=True, exist_ok=True)
     line = f"{now_iso()} | {message}\n"
-    with cfg.log_file.open("a", encoding="utf-8") as f:
+    with config.log_file.open("a", encoding="utf-8") as f:
         f.write(line)
 
 
-def load_state(cfg: Config) -> dict:
-    if cfg.state_file.exists():
+def load_processing_state(config: Config) -> dict:
+    if config.state_file.exists():
         try:
-            with cfg.state_file.open("r", encoding="utf-8") as f:
+            with config.state_file.open("r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             return {}
     return {}
 
 
-def save_state(cfg: Config, state: dict) -> None:
-    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
-    tmp = cfg.state_file.with_suffix(".tmp")
+def save_processing_state(config: Config, state: dict) -> None:
+    config.logs_dir.mkdir(parents=True, exist_ok=True)
+    tmp = config.state_file.with_suffix(".tmp")
     with tmp.open("w", encoding="utf-8") as f:
         json.dump(state, f, indent=2, ensure_ascii=False)
-    tmp.replace(cfg.state_file)
+    tmp.replace(config.state_file)
 
 
-def ensure_deps(cfg: "Config") -> None:
+def validate_dependencies(config: "Config") -> None:
     from shutil import which
-    if cfg.engine == "easyocr":
+    if config.engine == "easyocr":
         missing = []
         if easyocr is None:
             missing.append("easyocr")
@@ -156,7 +155,7 @@ def ensure_deps(cfg: "Config") -> None:
 # OCR
 # -----------------------------
 
-def pick_device(gpu_pref: str) -> Tuple[str, bool]:
+def pick_device(gpu_preference: str) -> Tuple[str, bool]:
     """Return (device_label, use_gpu_flag_for_easyocr)
     Note: EasyOCR gpu flag supports CUDA; MPS (Apple Silicon) is generally not supported via gpu=True.
     We fallback to CPU on non-CUDA platforms.
@@ -164,7 +163,7 @@ def pick_device(gpu_pref: str) -> Tuple[str, bool]:
     device = "cpu"
     gpu_flag = False
 
-    if gpu_pref == "cpu":
+    if gpu_preference == "cpu":
         return device, gpu_flag
 
     # Try CUDA
@@ -174,7 +173,7 @@ def pick_device(gpu_pref: str) -> Tuple[str, bool]:
         return device, gpu_flag
 
     # MPS check (Apple Silicon): EasyOCR doesn't expose MPS cleanly; use CPU
-    if gpu_pref == "cuda":
+    if gpu_preference == "cuda":
         # user forced CUDA but not available
         return device, gpu_flag
 
@@ -183,13 +182,13 @@ def pick_device(gpu_pref: str) -> Tuple[str, bool]:
 
 
 @dataclass
-class OCRResult:
+class TextExtractionResult:
     text: str
     avg_conf: float
     box_count: int
 
 
-def ocr_page(reader: "easyocr.Reader", image) -> OCRResult:
+def extract_text_from_image(reader: "easyocr.Reader", image) -> TextExtractionResult:
     # Convert PIL Image to numpy array for EasyOCR
     if hasattr(image, "mode"):
         img_np = np.array(image.convert("RGB"))
@@ -211,10 +210,10 @@ def ocr_page(reader: "easyocr.Reader", image) -> OCRResult:
             pass
     page_text = "\n".join(texts)
     avg_conf = sum(confs) / len(confs) if confs else 0.0
-    return OCRResult(text=page_text, avg_conf=avg_conf, box_count=len(res))
+    return TextExtractionResult(text=page_text, avg_conf=avg_conf, box_count=len(res))
 
 
-def rasterize_pdf(pdf_path: Path, dpi: int) -> List:
+def convert_pdf_to_images(pdf_path: Path, dpi: int) -> List:
     # Returns a list of PIL Images
     images = convert_from_path(str(pdf_path), dpi=dpi)
     return images
@@ -231,8 +230,8 @@ def get_pdf_page_count(pdf_path: Path) -> int:
         return 0
 
 
-def detect_language(images: List, probe_pages: int, device_gpu_flag: bool) -> Tuple[str, float, float, float, float, float, float, float, float, int, int, int, int]:
-    pages = images[:max(1, probe_pages)]
+def detect_document_language(images: List, language_detection_pages: int, use_gpu_acceleration: bool) -> Tuple[str, float, float, float, float, float, float, float, float, int, int, int, int]:
+    pages = images[:max(1, language_detection_pages)]
 
     ACCENTED = set("éáőúűóüöíÉÁŐÚŰÓÜÖÍ")
     # Minimal stopword lists (hand-picked frequent terms)
@@ -243,7 +242,7 @@ def detect_language(images: List, probe_pages: int, device_gpu_flag: bool) -> Tu
         "a az és hogy egy nem van is meg mint ha vagy volt ezt azt már még aki akié akik akiké akihez akkor alatt által amit arról aztán azok azoknak azzal be ben benne között vagyok voltak lesz lesznek igen nem igenis hanem hanemis de mert".split()
     )
 
-    def accent_ratio(text: str) -> float:
+    def calculate_accent_ratio(text: str) -> float:
         if not text:
             return 0.0
         letters = [ch for ch in text if ch.isalpha()]
@@ -252,7 +251,7 @@ def detect_language(images: List, probe_pages: int, device_gpu_flag: bool) -> Tu
         acc = sum(1 for ch in letters if ch in ACCENTED)
         return acc / max(1, len(letters))
 
-    def stopword_rate(text: str, lang: str) -> float:
+    def calculate_stopword_rate(text: str, lang: str) -> float:
         if not text:
             return 0.0
         txt = text.lower()
@@ -268,19 +267,19 @@ def detect_language(images: List, probe_pages: int, device_gpu_flag: bool) -> Tu
         return hits / max(1, len(tokens))
 
     def probe(lang: str) -> Tuple[float, float, float, int, int]:
-        reader = easyocr.Reader([lang], gpu=device_gpu_flag)
+        reader = easyocr.Reader([lang], gpu=use_gpu_acceleration)
         confs: List[float] = []
         texts: List[str] = []
         boxes_sum = 0
         for img in pages:
-            res = ocr_page(reader, img)
+            res = extract_text_from_image(reader, img)
             confs.append(res.avg_conf)
             texts.append(res.text)
             boxes_sum += int(res.box_count)
         avg_conf = sum(confs) / len(confs) if confs else 0.0
         combined_text = "\n".join(texts)
-        ratio = accent_ratio(combined_text)
-        sw_rate = stopword_rate(combined_text, lang)
+        ratio = calculate_accent_ratio(combined_text)
+        sw_rate = calculate_stopword_rate(combined_text, lang)
         return avg_conf, ratio, sw_rate, len(combined_text), boxes_sum
 
     en_conf, en_ratio, en_sw, en_chars, en_boxes = probe("en")
@@ -337,23 +336,23 @@ def append_markdown(md_path: Path, content: str) -> None:
 # Core processing
 # -----------------------------
 
-def process_pdf(cfg: Config, pdf_path: Path) -> None:
-    basename = pdf_path.stem
-    md_path = cfg.processed / f"{basename}.md"
+def convert_pdf_to_markdown(config: Config, pdf_path: Path) -> None:
+    pdf_filename = pdf_path.stem
+    markdown_output_path = config.processed / f"{pdf_filename}.md"
 
-    log_line(cfg, f"START {pdf_path}")
-    images = rasterize_pdf(pdf_path, cfg.dpi)
+    log_message(config, f"START {pdf_path}")
+    images = convert_pdf_to_images(pdf_path, config.dpi)
     total_pages = len(images)
 
-    device_label, gpu_flag = pick_device(cfg.gpu_pref)
-    log_line(cfg, f"DEVICE {device_label}")
+    device_label, gpu_flag = pick_device(config.gpu_pref)
+    log_message(config, f"DEVICE {device_label}")
 
     # Probe language on first page
-    det = detect_language(images, cfg.probe_pages, gpu_flag)
+    det = detect_document_language(images, config.probe_pages, gpu_flag)
     # Unpack results
     (lang, en_conf, hu_conf, en_ratio, hu_ratio, en_sw, hu_sw, en_score, hu_score, en_chars, hu_chars, en_boxes, hu_boxes) = det
-    log_line(
-        cfg,
+    log_message(
+        config,
         (
             f"PROBE lang={lang} "
             f"en_conf={en_conf:.3f} hu_conf={hu_conf:.3f} "
@@ -370,22 +369,22 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
     max_conf = max(en_conf, hu_conf)
     max_sw = max(en_sw, hu_sw)
     image_only = (
-        (max_chars < cfg.min_text_chars and max_boxes < cfg.min_boxes)
-        or (max_conf < cfg.min_conf and max_sw < 0.005)
+        (max_chars < config.min_text_chars and max_boxes < config.min_boxes)
+        or (max_conf < config.min_conf and max_sw < 0.005)
     )
-    if image_only and cfg.image_only_action == "skip":
-        log_line(
-            cfg,
+    if image_only and config.image_only_action == "skip":
+        log_message(
+            config,
             (
                 f"IMAGE_ONLY chars={max_chars} boxes={max_boxes} conf={max_conf:.3f} sw={max_sw:.3f} action=skip"
             ),
         )
         # Move the file to failed/ to mark it unprocessed
-        moved = move_pdf_to_failed(cfg, pdf_path)
-        log_line(cfg, f"MOVED {pdf_path} -> {moved}")
+        moved = move_to_failed_dir(config, pdf_path)
+        log_message(config, f"MOVED {pdf_path} -> {moved}")
         return
 
-    if cfg.engine == "docling":
+    if config.engine == "docling":
         # Use Docling CLI to convert to Markdown in a temporary output dir, then prepend our frontmatter.
         with tempfile.TemporaryDirectory(prefix="docling_") as tmpdir:
             out_dir = Path(tmpdir)
@@ -394,44 +393,44 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
                 "--to", "md",
                 "--ocr",
                 "--ocr-lang", lang,
-                "--table-mode", cfg.docling_table_mode,
-                "--image-export-mode", cfg.docling_image_mode,
-                "--device", cfg.docling_device,
+                "--table-mode", config.docling_table_mode,
+                "--image-export-mode", config.docling_image_mode,
+                "--device", config.docling_device,
                 "--output", str(out_dir),
                 str(pdf_path),
             ]
-            log_line(cfg, "DOCLING_CMD " + " ".join(cmd))
+            log_message(config, "DOCLING_CMD " + " ".join(cmd))
             subprocess.run(cmd, check=True)
 
             # Find the generated Markdown file
             md_files = list(out_dir.rglob("*.md"))
             if not md_files:
                 raise RuntimeError("Docling did not produce a Markdown file")
-            dl_md = md_files[0]
-            md_body = dl_md.read_text(encoding="utf-8")
+            docling_markdown_file = md_files[0]
+            md_body = docling_markdown_file.read_text(encoding="utf-8")
 
         # Build frontmatter and write final Markdown
         rel_pdf_link = pdf_path.name
         page_count = get_pdf_page_count(pdf_path) or total_pages
-        frontmatter = build_frontmatter(basename, rel_pdf_link, lang, page_count)
-        md_path.write_text(frontmatter + md_body, encoding="utf-8")
+        frontmatter = build_frontmatter(pdf_filename, rel_pdf_link, lang, page_count)
+        markdown_output_path.write_text(frontmatter + md_body, encoding="utf-8")
 
         # Update state as completed
-        state = load_state(cfg)
+        state = load_processing_state(config)
         state[str(pdf_path)] = {"completed_pages": page_count, "total_pages": page_count}
-        save_state(cfg, state)
-        log_line(cfg, f"FINISH {pdf_path}")
+        save_processing_state(config, state)
+        log_message(config, f"FINISH {pdf_path}")
         return
 
     # Prepare writer (EasyOCR path)
-    already_pages = parse_existing_pages(md_path) if cfg.resume else 0
+    already_pages = parse_existing_pages(markdown_output_path) if config.resume else 0
     start_page_idx = already_pages  # zero-based index to start
 
-    if not md_path.exists():
+    if not markdown_output_path.exists():
         # PDF and MD will live side-by-side in processed/
         rel_pdf_link = pdf_path.name  # relative link within processed/
-        frontmatter = build_frontmatter(basename, rel_pdf_link, lang, total_pages)
-        append_markdown(md_path, frontmatter)
+        frontmatter = build_frontmatter(pdf_filename, rel_pdf_link, lang, total_pages)
+        append_markdown(markdown_output_path, frontmatter)
 
     # Create reader once for chosen language
     reader = easyocr.Reader([lang], gpu=gpu_flag)
@@ -439,22 +438,22 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
     # Process pages sequentially
     for i in range(start_page_idx, total_pages):
         page_no = i + 1
-        log_line(cfg, f"PAGE {basename} {page_no}/{total_pages}")
-        res = ocr_page(reader, images[i])
+        log_message(config, f"PAGE {pdf_filename} {page_no}/{total_pages}")
+        res = extract_text_from_image(reader, images[i])
         section = f"## Page {page_no}\n\n{res.text}\n\n"
-        append_markdown(md_path, section)
+        append_markdown(markdown_output_path, section)
 
         # Update state
-        state = load_state(cfg)
+        state = load_processing_state(config)
         state[str(pdf_path)] = {"completed_pages": page_no, "total_pages": total_pages}
-        save_state(cfg, state)
+        save_processing_state(config, state)
 
-    log_line(cfg, f"FINISH {pdf_path}")
+    log_message(config, f"FINISH {pdf_path}")
 
 
-def move_pdf_to_processed(cfg: Config, original_pdf: Path) -> Path:
-    target = cfg.processed / original_pdf.name
-    cfg.processed.mkdir(parents=True, exist_ok=True)
+def move_to_processed_dir(config: Config, original_pdf: Path) -> Path:
+    target = config.processed / original_pdf.name
+    config.processed.mkdir(parents=True, exist_ok=True)
     if original_pdf.resolve() == target.resolve():
         return target
     if target.exists():
@@ -468,9 +467,9 @@ def move_pdf_to_processed(cfg: Config, original_pdf: Path) -> Path:
     return target
 
 
-def move_pdf_to_failed(cfg: Config, original_pdf: Path) -> Path:
-    target = cfg.failed / original_pdf.name
-    cfg.failed.mkdir(parents=True, exist_ok=True)
+def move_to_failed_dir(config: Config, original_pdf: Path) -> Path:
+    target = config.failed / original_pdf.name
+    config.failed.mkdir(parents=True, exist_ok=True)
     if original_pdf.resolve() == target.resolve():
         return target
     if target.exists():
@@ -483,34 +482,34 @@ def move_pdf_to_failed(cfg: Config, original_pdf: Path) -> Path:
     return target
 
 
-def scan_inbox(cfg: Config) -> List[Path]:
-    return sorted([p for p in cfg.inbox.glob("*.pdf") if p.is_file()])
+def find_pdf_files(config: Config) -> List[Path]:
+    return sorted([p for p in config.inbox.glob("*.pdf") if p.is_file()])
 
 
-def process_all(cfg: Config) -> None:
-    ensure_deps(cfg)
+def process_inbox_files(config: Config) -> None:
+    validate_dependencies(config)
 
-    cfg.inbox.mkdir(parents=True, exist_ok=True)
-    cfg.processed.mkdir(parents=True, exist_ok=True)
-    cfg.failed.mkdir(parents=True, exist_ok=True)
-    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    config.inbox.mkdir(parents=True, exist_ok=True)
+    config.processed.mkdir(parents=True, exist_ok=True)
+    config.failed.mkdir(parents=True, exist_ok=True)
+    config.logs_dir.mkdir(parents=True, exist_ok=True)
 
-    pdfs = scan_inbox(cfg)
+    pdfs = find_pdf_files(config)
     if not pdfs:
-        print(f"No PDFs found in {cfg.inbox}")
+        print(f"No PDFs found in {config.inbox}")
         return
 
     for pdf in pdfs:
         try:
-            process_pdf(cfg, pdf)
+            convert_pdf_to_markdown(config, pdf)
             # Move only after full success
-            moved = move_pdf_to_processed(cfg, pdf)
-            log_line(cfg, f"MOVED {pdf} -> {moved}")
+            moved = move_to_processed_dir(config, pdf)
+            log_message(config, f"MOVED {pdf} -> {moved}")
         except Exception as e:
-            log_line(cfg, f"ERROR {pdf} {type(e).__name__}: {e}")
+            log_message(config, f"ERROR {pdf} {type(e).__name__}: {e}")
             try:
-                moved = move_pdf_to_failed(cfg, pdf)
-                log_line(cfg, f"MOVED {pdf} -> {moved}")
+                moved = move_to_failed_dir(config, pdf)
+                log_message(config, f"MOVED {pdf} -> {moved}")
             except Exception:
                 pass
             print(f"Error processing {pdf}: {e}", file=sys.stderr)
@@ -521,7 +520,7 @@ def process_all(cfg: Config) -> None:
 # -----------------------------
 
 def parse_args(argv: Optional[List[str]] = None) -> Config:
-    parser = argparse.ArgumentParser(description="OCR scanned PDFs to Obsidian-friendly Markdown")
+    parser = argparse.ArgumentParser(description="Convert PDFs to Obsidian-friendly Markdown")
     parser.add_argument("--inbox", default="inbox", help="Input directory for PDFs")
     parser.add_argument("--processed", default="processed", help="Directory for processed outputs (PDF + Markdown)")
     parser.add_argument("--failed", default="failed", help="Directory for unprocessed/failed PDFs")
@@ -529,17 +528,17 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
     parser.add_argument("--log", default=None, help="Log file path (default logs/run.log)")
     parser.add_argument("--dpi", type=int, default=300, help="Rasterization DPI")
     parser.add_argument("--workers", type=int, default=4, help="Parallel workers (reserved for future use)")
-    parser.add_argument("--gpu", choices=["auto", "cpu", "cuda"], default="auto", help="GPU preference (CUDA only)")
+    parser.add_argument("--gpu-preference", choices=["auto", "cpu", "cuda"], default="auto", help="GPU preference (CUDA only)")
     parser.add_argument("--resume", action="store_true", help="Resume and append missing pages if output exists")
-    parser.add_argument("--probe-pages", type=int, default=1, help="Number of pages to probe for language detection")
+    parser.add_argument("--language-detection-pages", type=int, default=1, help="Number of pages to probe for language detection")
     parser.add_argument("--image-only-action", choices=["skip", "note"], default="skip", help="How to handle image-only PDFs")
     parser.add_argument("--min-text-chars", type=int, default=50, help="Minimum text characters in probe to treat as text")
     parser.add_argument("--min-boxes", type=int, default=3, help="Minimum OCR boxes in probe to treat as text")
     parser.add_argument("--min-conf", type=float, default=0.35, help="Minimum average confidence in probe to treat as text")
-    parser.add_argument("--engine", choices=["easyocr", "docling"], default="easyocr", help="OCR engine to use")
-    parser.add_argument("--docling-device", choices=["auto", "cpu", "cuda", "mps"], default="mps", help="Docling device")
-    parser.add_argument("--docling-image-mode", choices=["placeholder", "referenced", "embedded"], default="placeholder", help="Docling image export mode")
-    parser.add_argument("--docling-table-mode", choices=["fast", "accurate"], default="accurate", help="Docling table mode")
+    parser.add_argument("--engine", choices=["easyocr", "docling"], default="easyocr", help="Text extraction engine to use")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="mps", help="Processing device for Docling engine")
+    parser.add_argument("--image-export-mode", choices=["placeholder", "referenced", "embedded"], default="placeholder", help="Image export mode for Docling engine")
+    parser.add_argument("--table-extraction-mode", choices=["fast", "accurate"], default="accurate", help="Table extraction mode for Docling engine")
 
     args = parser.parse_args(argv)
 
@@ -555,24 +554,24 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
         state_file=logs_dir / "state.json",
         dpi=args.dpi,
         workers=max(1, args.workers),
-        gpu_pref=args.gpu,
+        gpu_pref=args.gpu_preference,
         resume=bool(args.resume),
-        probe_pages=max(1, args.probe_pages),
+        probe_pages=max(1, args.language_detection_pages),
         image_only_action=args.image_only_action,
         min_text_chars=args.min_text_chars,
         min_boxes=args.min_boxes,
         min_conf=float(args.min_conf),
         engine=args.engine,
-        docling_device=args.docling_device,
-        docling_image_mode=args.docling_image_mode,
-        docling_table_mode=args.docling_table_mode,
+        docling_device=args.device,
+        docling_image_mode=args.image_export_mode,
+        docling_table_mode=args.table_extraction_mode,
     )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    cfg = parse_args(argv)
+    config = parse_args(argv)
     try:
-        process_all(cfg)
+        process_inbox_files(config)
         return 0
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)

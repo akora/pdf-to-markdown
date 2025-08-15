@@ -1,11 +1,11 @@
-# Local Document OCR to Markdown
+# PDF to Markdown Converter
 
-A simple local tool to convert scanned PDF files into Obsidian-friendly Markdown files.
+A simple local tool to convert PDF files into Obsidian-friendly Markdown files using EasyOCR or Docling engines.
 
-- Inbox processing: `inbox/` -> OCR -> `processed/` writes `.md` next to `.pdf`; on failure moves PDF to `failed/`.
-- Language detection between English and Hungarian via a 1-page probe, enhanced with accent- and stopword-based scoring.
+- Inbox processing: `inbox/` -> conversion -> `processed/` writes `.md` next to `.pdf`; on failure moves PDF to `failed/`.
+- Automatic language detection between English and Hungarian via a 1-page probe, enhanced with accent- and stopword-based scoring.
 - Image-only PDF detection with configurable thresholds and default skip behavior (no Markdown created, file moved and logged).
-- EasyOCR + pdf2image (Poppler) at 300 DPI.
+- Two engines: EasyOCR + pdf2image (Poppler) at 300 DPI, or Docling for advanced PDF understanding.
 - Plain-text logging in `logs/run.log` and resumable processing via `--resume` and `logs/state.json`.
 
 ## Prerequisites
@@ -45,11 +45,11 @@ These will be created on first run if missing.
 Best working command on Apple Silicon (no images, accurate tables, automatic language detection, Obsidian-friendly Markdown written to `processed/`):
 
 ```bash
-python ocrmd.py \
+python pdf_to_markdown.py \
   --engine docling \
-  --docling-device mps \
-  --docling-image-mode placeholder \
-  --docling-table-mode accurate \
+  --device mps \
+  --image-export-mode placeholder \
+  --table-extraction-mode accurate \
   --inbox inbox \
   --processed processed \
   --failed failed \
@@ -57,9 +57,9 @@ python ocrmd.py \
 ```
 
 - **engine**: switches to Docling for robust PDF→Markdown.
-- **docling-device mps**: Apple Silicon GPU acceleration path (Docling handles this internally).
-- **image-mode placeholder**: no image files exported (smallest Markdown output). Use `referenced` to keep images next to the Markdown.
-- **table-mode accurate**: higher quality table extraction.
+- **device mps**: Apple Silicon GPU acceleration path (Docling handles this internally).
+- **image-export-mode placeholder**: no image files exported (smallest Markdown output). Use `referenced` to keep images next to the Markdown.
+- **table-extraction-mode accurate**: higher quality table extraction.
 - YAML frontmatter is prepended to match Obsidian usage (`title`, `source`, `detected_language`, `page_count`, `processed_at`).
 
 Docling does not require Poppler. Poppler is only needed for the EasyOCR path.
@@ -67,24 +67,25 @@ Docling does not require Poppler. Poppler is only needed for the EasyOCR path.
 ### EasyOCR engine
 
 ```bash
-python ocrmd.py \
+python pdf_to_markdown.py \
+  --engine easyocr \
   --inbox inbox \
   --processed processed \
   --failed failed \
   --dpi 300 \
   --workers 4 \
-  --gpu auto \
+  --gpu-preference auto \
   --resume \
   --log logs/run.log \
-  --probe-pages 1 \
+  --language-detection-pages 1 \
   --image-only-action skip \
   --min-text-chars 50 \
   --min-boxes 3 \
   --min-conf 0.35
 ```
 
-- `--resume`: append missing pages if an output `.md` already exists in `processed/`.
-- `--gpu auto`: uses CUDA if available, otherwise CPU. Apple Silicon MPS is not used by EasyOCR; it will fall back to CPU.
+- `--resume`: append missing pages if an output `.md` already exists in `processed/` (EasyOCR only).
+- `--gpu-preference auto`: uses CUDA if available, otherwise CPU. Apple Silicon MPS is not used by EasyOCR; it will fall back to CPU.
 - `--image-only-action {skip,note}`: on low-text PDFs, default `skip` moves the PDF to `failed/` and does not create Markdown.
 - Thresholds used during the probe to decide image-only: `--min-text-chars`, `--min-boxes`, `--min-conf`.
 
@@ -138,7 +139,7 @@ The `source` field links to the sibling PDF (same directory, relative filename o
 Place a few sample PDFs in `inbox/` and run the command above. Confirm:
 
 - Language detection chooses `en` vs `hu` appropriately.
-- Markdown created in `processed/` (paired `.md` next to `.pdf`) with correct frontmatter and page sections.
+- Markdown created in `processed/` (paired `.md` next to `.pdf`) with correct frontmatter and content sections.
 - Original PDFs moved to `processed/` after success.
-- Re-running with `--resume` appends missing pages when applicable.
+- Re-running with `--resume` appends missing pages when applicable (EasyOCR only).
 - Image-only PDFs are skipped (no `.md`), moved to `failed/`, and `IMAGE_ONLY` entries appear in `logs/run.log` alongside `PROBE`, `PAGE`, and `FINISH` lines.
