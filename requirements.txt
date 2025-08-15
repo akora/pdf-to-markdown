@@ -1,3 +1,5 @@
 easyocr
 pdf2image
 torch
+docling
+pypdfium2

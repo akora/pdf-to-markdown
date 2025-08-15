@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 import numpy as np
 import warnings
+import subprocess
+import tempfile
 
 # Imports must be at top per guidelines
 try:
@@ -47,6 +49,11 @@ try:
     from pdf2image import convert_from_path
 except Exception:
     convert_from_path = None
+
+try:
+    import pypdfium2
+except Exception:
+    pypdfium2 = None
 
 
 # Suppress noisy PyTorch DataLoader warning on macOS/MPS about pin_memory
@@ -77,6 +84,10 @@ class Config:
     min_text_chars: int
     min_boxes: int
     min_conf: float
+    engine: str  # "easyocr" | "docling"
+    docling_device: str  # "auto" | "cpu" | "cuda" | "mps"
+    docling_image_mode: str  # "placeholder" | "referenced" | "embedded"
+    docling_table_mode: str  # "fast" | "accurate"
 
 
 # -----------------------------
@@ -115,24 +126,30 @@ def save_state(cfg: Config, state: dict) -> None:
     tmp.replace(cfg.state_file)
 
 
-def ensure_deps() -> None:
-    missing = []
-    if easyocr is None:
-        missing.append("easyocr")
-    if convert_from_path is None:
-        missing.append("pdf2image")
-    if missing:
-        raise RuntimeError(
-            "Missing Python dependencies: " + ", ".join(missing) +
-            "\nInstall with: pip install easyocr pdf2image torch"
-        )
-
-    # Poppler check: ensure pdftoppm is available in PATH (mac via Homebrew)
+def ensure_deps(cfg: "Config") -> None:
     from shutil import which
-    if which("pdftoppm") is None:
-        raise RuntimeError(
-            "Poppler not found (pdftoppm missing). Install via Homebrew: brew install poppler"
-        )
+    if cfg.engine == "easyocr":
+        missing = []
+        if easyocr is None:
+            missing.append("easyocr")
+        if convert_from_path is None:
+            missing.append("pdf2image")
+        if missing:
+            raise RuntimeError(
+                "Missing Python dependencies: " + ", ".join(missing) +
+                "\nInstall with: pip install easyocr pdf2image torch"
+            )
+        # Poppler check: ensure pdftoppm is available in PATH (mac via Homebrew)
+        if which("pdftoppm") is None:
+            raise RuntimeError(
+                "Poppler not found (pdftoppm missing). Install via Homebrew: brew install poppler"
+            )
+    else:
+        # Docling path: ensure docling CLI exists
+        if which("docling") is None:
+            raise RuntimeError(
+                "Docling CLI not found. Install in your environment: pip install docling"
+            )
 
 
 # -----------------------------
@@ -201,6 +218,17 @@ def rasterize_pdf(pdf_path: Path, dpi: int) -> List:
     # Returns a list of PIL Images
     images = convert_from_path(str(pdf_path), dpi=dpi)
     return images
+
+
+def get_pdf_page_count(pdf_path: Path) -> int:
+    """Return the number of pages using pypdfium2 if available; fallback to 0."""
+    try:
+        if pypdfium2 is None:
+            return 0
+        doc = pypdfium2.PdfDocument(str(pdf_path))
+        return len(doc)
+    except Exception:
+        return 0
 
 
 def detect_language(images: List, probe_pages: int, device_gpu_flag: bool) -> Tuple[str, float, float, float, float, float, float, float, float, int, int, int, int]:
@@ -357,7 +385,45 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
         log_line(cfg, f"MOVED {pdf_path} -> {moved}")
         return
 
-    # Prepare writer
+    if cfg.engine == "docling":
+        # Use Docling CLI to convert to Markdown in a temporary output dir, then prepend our frontmatter.
+        with tempfile.TemporaryDirectory(prefix="docling_") as tmpdir:
+            out_dir = Path(tmpdir)
+            cmd = [
+                "docling",
+                "--to", "md",
+                "--ocr",
+                "--ocr-lang", lang,
+                "--table-mode", cfg.docling_table_mode,
+                "--image-export-mode", cfg.docling_image_mode,
+                "--device", cfg.docling_device,
+                "--output", str(out_dir),
+                str(pdf_path),
+            ]
+            log_line(cfg, "DOCLING_CMD " + " ".join(cmd))
+            subprocess.run(cmd, check=True)
+
+            # Find the generated Markdown file
+            md_files = list(out_dir.rglob("*.md"))
+            if not md_files:
+                raise RuntimeError("Docling did not produce a Markdown file")
+            dl_md = md_files[0]
+            md_body = dl_md.read_text(encoding="utf-8")
+
+        # Build frontmatter and write final Markdown
+        rel_pdf_link = pdf_path.name
+        page_count = get_pdf_page_count(pdf_path) or total_pages
+        frontmatter = build_frontmatter(basename, rel_pdf_link, lang, page_count)
+        md_path.write_text(frontmatter + md_body, encoding="utf-8")
+
+        # Update state as completed
+        state = load_state(cfg)
+        state[str(pdf_path)] = {"completed_pages": page_count, "total_pages": page_count}
+        save_state(cfg, state)
+        log_line(cfg, f"FINISH {pdf_path}")
+        return
+
+    # Prepare writer (EasyOCR path)
     already_pages = parse_existing_pages(md_path) if cfg.resume else 0
     start_page_idx = already_pages  # zero-based index to start
 
@@ -370,7 +436,7 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
     # Create reader once for chosen language
     reader = easyocr.Reader([lang], gpu=gpu_flag)
 
-    # Process pages sequentially or via thread pool (CPU-bound; EasyOCR is PyTorch -> not great for threads). Keep simple sequential.
+    # Process pages sequentially
     for i in range(start_page_idx, total_pages):
         page_no = i + 1
         log_line(cfg, f"PAGE {basename} {page_no}/{total_pages}")
@@ -422,7 +488,7 @@ def scan_inbox(cfg: Config) -> List[Path]:
 
 
 def process_all(cfg: Config) -> None:
-    ensure_deps()
+    ensure_deps(cfg)
 
     cfg.inbox.mkdir(parents=True, exist_ok=True)
     cfg.processed.mkdir(parents=True, exist_ok=True)
@@ -470,6 +536,10 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
     parser.add_argument("--min-text-chars", type=int, default=50, help="Minimum text characters in probe to treat as text")
     parser.add_argument("--min-boxes", type=int, default=3, help="Minimum OCR boxes in probe to treat as text")
     parser.add_argument("--min-conf", type=float, default=0.35, help="Minimum average confidence in probe to treat as text")
+    parser.add_argument("--engine", choices=["easyocr", "docling"], default="easyocr", help="OCR engine to use")
+    parser.add_argument("--docling-device", choices=["auto", "cpu", "cuda", "mps"], default="mps", help="Docling device")
+    parser.add_argument("--docling-image-mode", choices=["placeholder", "referenced", "embedded"], default="placeholder", help="Docling image export mode")
+    parser.add_argument("--docling-table-mode", choices=["fast", "accurate"], default="accurate", help="Docling table mode")
 
     args = parser.parse_args(argv)
 
@@ -492,6 +562,10 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
         min_text_chars=args.min_text_chars,
         min_boxes=args.min_boxes,
         min_conf=float(args.min_conf),
+        engine=args.engine,
+        docling_device=args.docling_device,
+        docling_image_mode=args.docling_image_mode,
+        docling_table_mode=args.docling_table_mode,
     )
 
 
