@@ -258,10 +258,9 @@ def detect_language(images: List, probe_pages: int, device_gpu_flag: bool) -> Tu
     en_conf, en_ratio, en_sw, en_chars, en_boxes = probe("en")
     hu_conf, hu_ratio, hu_sw, hu_chars, hu_boxes = probe("hu")
 
-    a = 0.2  # weight for accent ratio
-    b = 0.3  # weight for stopword rate
-    en_score = en_conf + a * en_ratio + b * en_sw
-    hu_score = hu_conf + a * hu_ratio + b * hu_sw
+    # Decide purely based on diacritics (Hungarian accented characters) ratio
+    en_score = en_ratio
+    hu_score = hu_ratio
 
     picked = "en" if en_score >= hu_score else "hu"
     # Return confidences, ratios, and scores for logging
