@@ -11,7 +11,7 @@ A simple local tool to convert scanned PDF files into Obsidian-friendly Markdown
 ## Prerequisites
 
 - macOS
-- Homebrew Poppler (for `pdf2image`):
+- Homebrew Poppler (for `pdf2image`, only needed with the EasyOCR engine):
 
 ```bash
 brew install poppler
@@ -39,6 +39,32 @@ If you need a specific torch build (GPU/CUDA), refer to PyTorch install instruct
 These will be created on first run if missing.
 
 ## Usage
+
+### Docling engine (recommended)
+
+Best working command on Apple Silicon (no images, accurate tables, automatic language detection, Obsidian-friendly Markdown written to `processed/`):
+
+```bash
+python ocrmd.py \
+  --engine docling \
+  --docling-device mps \
+  --docling-image-mode placeholder \
+  --docling-table-mode accurate \
+  --inbox inbox \
+  --processed processed \
+  --failed failed \
+  --logs logs
+```
+
+- **engine**: switches to Docling for robust PDF→Markdown.
+- **docling-device mps**: Apple Silicon GPU acceleration path (Docling handles this internally).
+- **image-mode placeholder**: no image files exported (smallest Markdown output). Use `referenced` to keep images next to the Markdown.
+- **table-mode accurate**: higher quality table extraction.
+- YAML frontmatter is prepended to match Obsidian usage (`title`, `source`, `detected_language`, `page_count`, `processed_at`).
+
+Docling does not require Poppler. Poppler is only needed for the EasyOCR path.
+
+### EasyOCR engine
 
 ```bash
 python ocrmd.py \
