@@ -5,13 +5,13 @@ Local PDF OCR to Markdown (Obsidian-friendly)
 - Scans an inbox directory for PDFs
 - Rasterizes pages at 300 DPI via pdf2image (requires Poppler installed and on PATH)
 - Uses EasyOCR to extract text with a 1-page language probe between English and Hungarian
-- Writes one Markdown per PDF into texts/ with YAML frontmatter and per-page sections
+- Writes one Markdown per PDF into processed/ with YAML frontmatter and per-page sections
 - Supports resume/appending missing pages
-- Moves processed PDFs to pdfs/ after success
+- Moves processed PDFs to processed/ after success
 - Logs plain text events to logs/run.log
 
 Usage example:
-  python ocrmd.py --inbox inbox --pdfs pdfs --texts texts --dpi 300 --workers 4 --gpu auto --resume --log logs/run.log --probe-pages 1
+  python ocrmd.py --inbox inbox --processed processed --failed failed --dpi 300 --workers 4 --gpu auto --resume --log logs/run.log --probe-pages 1
 
 Dependencies:
   - torch (CPU ok; CUDA optional)
@@ -63,8 +63,8 @@ warnings.filterwarnings(
 @dataclass
 class Config:
     inbox: Path
-    pdfs: Path
-    texts: Path
+    processed: Path
+    failed: Path
     logs_dir: Path
     log_file: Path
     state_file: Path
@@ -272,7 +272,7 @@ def detect_language(images: List, probe_pages: int, device_gpu_flag: bool) -> Tu
 # Markdown writer
 # -----------------------------
 
-def build_frontmatter(title: str, rel_pdf_link: str, lang: str, page_count: int, dpi: int, engine: str) -> str:
+def build_frontmatter(title: str, rel_pdf_link: str, lang: str, page_count: int) -> str:
     ts = now_iso()
     fm = (
         "---\n"
@@ -281,8 +281,6 @@ def build_frontmatter(title: str, rel_pdf_link: str, lang: str, page_count: int,
         f"detected_language: {lang}\n"
         f"page_count: {page_count}\n"
         f"processed_at: {ts}\n"
-        f"engine: {engine}\n"
-        f"dpi: {dpi}\n"
         "---\n\n"
     )
     return fm
@@ -314,7 +312,7 @@ def append_markdown(md_path: Path, content: str) -> None:
 
 def process_pdf(cfg: Config, pdf_path: Path) -> None:
     basename = pdf_path.stem
-    md_path = cfg.texts / f"{basename}.md"
+    md_path = cfg.processed / f"{basename}.md"
 
     log_line(cfg, f"START {pdf_path}")
     images = rasterize_pdf(pdf_path, cfg.dpi)
@@ -355,8 +353,8 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
                 f"IMAGE_ONLY chars={max_chars} boxes={max_boxes} conf={max_conf:.3f} sw={max_sw:.3f} action=skip"
             ),
         )
-        # Move the file to pdfs/ to mark it processed
-        moved = move_pdf_after_success(cfg, pdf_path)
+        # Move the file to failed/ to mark it unprocessed
+        moved = move_pdf_to_failed(cfg, pdf_path)
         log_line(cfg, f"MOVED {pdf_path} -> {moved}")
         return
 
@@ -364,13 +362,10 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
     already_pages = parse_existing_pages(md_path) if cfg.resume else 0
     start_page_idx = already_pages  # zero-based index to start
 
-    engine = f"EasyOCR/{easyocr.__version__ if hasattr(easyocr, '__version__') else 'unknown'}"
-
     if not md_path.exists():
-        # Link should point to final destination in pdfs/, not the current inbox path
-        final_pdf_path = cfg.pdfs / pdf_path.name
-        rel_pdf_link = os.path.relpath(final_pdf_path, cfg.texts)
-        frontmatter = build_frontmatter(basename, rel_pdf_link, lang, total_pages, cfg.dpi, engine)
+        # PDF and MD will live side-by-side in processed/
+        rel_pdf_link = pdf_path.name  # relative link within processed/
+        frontmatter = build_frontmatter(basename, rel_pdf_link, lang, total_pages)
         append_markdown(md_path, frontmatter)
 
     # Create reader once for chosen language
@@ -392,13 +387,28 @@ def process_pdf(cfg: Config, pdf_path: Path) -> None:
     log_line(cfg, f"FINISH {pdf_path}")
 
 
-def move_pdf_after_success(cfg: Config, original_pdf: Path) -> Path:
-    target = cfg.pdfs / original_pdf.name
-    cfg.pdfs.mkdir(parents=True, exist_ok=True)
+def move_pdf_to_processed(cfg: Config, original_pdf: Path) -> Path:
+    target = cfg.processed / original_pdf.name
+    cfg.processed.mkdir(parents=True, exist_ok=True)
     if original_pdf.resolve() == target.resolve():
         return target
     if target.exists():
         # If already exists (previous run), remove source to avoid duplicates
+        try:
+            original_pdf.unlink()
+        except Exception:
+            pass
+        return target
+    shutil.move(str(original_pdf), str(target))
+    return target
+
+
+def move_pdf_to_failed(cfg: Config, original_pdf: Path) -> Path:
+    target = cfg.failed / original_pdf.name
+    cfg.failed.mkdir(parents=True, exist_ok=True)
+    if original_pdf.resolve() == target.resolve():
+        return target
+    if target.exists():
         try:
             original_pdf.unlink()
         except Exception:
@@ -416,8 +426,8 @@ def process_all(cfg: Config) -> None:
     ensure_deps()
 
     cfg.inbox.mkdir(parents=True, exist_ok=True)
-    cfg.texts.mkdir(parents=True, exist_ok=True)
-    cfg.pdfs.mkdir(parents=True, exist_ok=True)
+    cfg.processed.mkdir(parents=True, exist_ok=True)
+    cfg.failed.mkdir(parents=True, exist_ok=True)
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
 
     pdfs = scan_inbox(cfg)
@@ -429,10 +439,15 @@ def process_all(cfg: Config) -> None:
         try:
             process_pdf(cfg, pdf)
             # Move only after full success
-            moved = move_pdf_after_success(cfg, pdf)
+            moved = move_pdf_to_processed(cfg, pdf)
             log_line(cfg, f"MOVED {pdf} -> {moved}")
         except Exception as e:
             log_line(cfg, f"ERROR {pdf} {type(e).__name__}: {e}")
+            try:
+                moved = move_pdf_to_failed(cfg, pdf)
+                log_line(cfg, f"MOVED {pdf} -> {moved}")
+            except Exception:
+                pass
             print(f"Error processing {pdf}: {e}", file=sys.stderr)
 
 
@@ -443,8 +458,8 @@ def process_all(cfg: Config) -> None:
 def parse_args(argv: Optional[List[str]] = None) -> Config:
     parser = argparse.ArgumentParser(description="OCR scanned PDFs to Obsidian-friendly Markdown")
     parser.add_argument("--inbox", default="inbox", help="Input directory for PDFs")
-    parser.add_argument("--pdfs", default="pdfs", help="Directory to move processed PDFs")
-    parser.add_argument("--texts", default="texts", help="Directory to write Markdown outputs")
+    parser.add_argument("--processed", default="processed", help="Directory for processed outputs (PDF + Markdown)")
+    parser.add_argument("--failed", default="failed", help="Directory for unprocessed/failed PDFs")
     parser.add_argument("--logs", default="logs", help="Directory for logs and state")
     parser.add_argument("--log", default=None, help="Log file path (default logs/run.log)")
     parser.add_argument("--dpi", type=int, default=300, help="Rasterization DPI")
@@ -464,8 +479,8 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
 
     return Config(
         inbox=Path(args.inbox),
-        pdfs=Path(args.pdfs),
-        texts=Path(args.texts),
+        processed=Path(args.processed),
+        failed=Path(args.failed),
         logs_dir=logs_dir,
         log_file=log_file,
         state_file=logs_dir / "state.json",

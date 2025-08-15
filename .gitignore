@@ -14,8 +14,8 @@ env/
 
 # Local data/output (generated or personal)
 inbox/
-pdfs/
-texts/
+processed/
+failed/
 
 # Logs and state
 logs/

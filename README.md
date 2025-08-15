@@ -2,7 +2,7 @@
 
 A simple local tool to convert scanned PDF files into Obsidian-friendly Markdown files.
 
-- Inbox processing: `inbox/` -> OCR -> `texts/` markdown, then original PDF moved to `pdfs/`.
+- Inbox processing: `inbox/` -> OCR -> `processed/` writes `.md` next to `.pdf`; on failure moves PDF to `failed/`.
 - Language detection between English and Hungarian via a 1-page probe, enhanced with accent- and stopword-based scoring.
 - Image-only PDF detection with configurable thresholds and default skip behavior (no Markdown created, file moved and logged).
 - EasyOCR + pdf2image (Poppler) at 300 DPI.
@@ -32,8 +32,8 @@ If you need a specific torch build (GPU/CUDA), refer to PyTorch install instruct
 ## Directory layout
 
 - `inbox/` — place your input PDFs here
-- `pdfs/` — processed originals are moved here after success
-- `texts/` — generated Markdown files
+- `processed/` — processed originals and generated Markdown files (paired by basename)
+- `failed/` — PDFs that could not be processed (e.g., image-only per thresholds or runtime error)
 - `logs/` — run logs and `state.json`
 
 These will be created on first run if missing.
@@ -43,8 +43,8 @@ These will be created on first run if missing.
 ```bash
 python ocrmd.py \
   --inbox inbox \
-  --pdfs pdfs \
-  --texts texts \
+  --processed processed \
+  --failed failed \
   --dpi 300 \
   --workers 4 \
   --gpu auto \
@@ -57,24 +57,22 @@ python ocrmd.py \
   --min-conf 0.35
 ```
 
-- `--resume`: append missing pages if an output `.md` already exists.
+- `--resume`: append missing pages if an output `.md` already exists in `processed/`.
 - `--gpu auto`: uses CUDA if available, otherwise CPU. Apple Silicon MPS is not used by EasyOCR; it will fall back to CPU.
-- `--image-only-action {skip,note}`: on low-text PDFs, default `skip` moves the PDF to `pdfs/` and does not create Markdown.
+- `--image-only-action {skip,note}`: on low-text PDFs, default `skip` moves the PDF to `failed/` and does not create Markdown.
 - Thresholds used during the probe to decide image-only: `--min-text-chars`, `--min-boxes`, `--min-conf`.
 
 ## Output format
 
-Each output file in `texts/` has the same basename as the PDF, with YAML frontmatter and per-page sections, for example:
+Each output file in `processed/` has the same basename as the PDF, with YAML frontmatter and per-page sections, for example. The `.md` sits next to the `.pdf`, so they pair by name and sort together:
 
 ```markdown
 ---
 title: SampleDoc
-source: [SampleDoc](../pdfs/SampleDoc.pdf)
+source: [SampleDoc](SampleDoc.pdf)
 detected_language: en
 page_count: 3
 processed_at: 2025-08-15T07:38:06+02:00
-engine: EasyOCR/unknown
-dpi: 300
 ---
 
 ## Page 1
@@ -86,7 +84,7 @@ dpi: 300
 ...text...
 ```
 
-The `source` field is a Markdown link pointing to the original PDF now located in `pdfs/`.
+The `source` field links to the sibling PDF (same directory, relative filename only).
 
 ## Language detection and accuracy
 
@@ -101,7 +99,7 @@ The `source` field is a Markdown link pointing to the original PDF now located i
   - max(chars) < `--min-text-chars` AND max(boxes) < `--min-boxes`, or
   - max(avg_conf) < `--min-conf` AND max(stopword_rate) < 0.005.
 - Default action: `--image-only-action skip`.
-  - Logs an `IMAGE_ONLY ...` line and moves the PDF to `pdfs/`.
+  - Logs an `IMAGE_ONLY ...` line and moves the PDF to `failed/`.
   - No Markdown is produced.
 
 ## Notes
@@ -114,7 +112,7 @@ The `source` field is a Markdown link pointing to the original PDF now located i
 Place a few sample PDFs in `inbox/` and run the command above. Confirm:
 
 - Language detection chooses `en` vs `hu` appropriately.
-- Markdown created in `texts/` with correct frontmatter and page sections.
-- Original PDFs moved to `pdfs/` after success.
+- Markdown created in `processed/` (paired `.md` next to `.pdf`) with correct frontmatter and page sections.
+- Original PDFs moved to `processed/` after success.
 - Re-running with `--resume` appends missing pages when applicable.
-- Image-only PDFs are skipped (no `.md`), moved to `pdfs/`, and `IMAGE_ONLY` entries appear in `logs/run.log` alongside `PROBE`, `PAGE`, and `FINISH` lines.
+- Image-only PDFs are skipped (no `.md`), moved to `failed/`, and `IMAGE_ONLY` entries appear in `logs/run.log` alongside `PROBE`, `PAGE`, and `FINISH` lines.
