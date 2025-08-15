@@ -87,6 +87,7 @@ class Config:
     docling_device: str  # "auto" | "cpu" | "cuda" | "mps"
     docling_image_mode: str  # "placeholder" | "referenced" | "embedded"
     docling_table_mode: str  # "fast" | "accurate"
+    fix_markdown_lint: bool  # whether to apply markdown linting fixes
 
 
 # -----------------------------
@@ -332,6 +333,66 @@ def append_markdown(md_path: Path, content: str) -> None:
         f.write(content)
 
 
+def fix_markdown_linting(content: str) -> str:
+    """Apply markdown linting fixes to content."""
+    lines = content.split('\n')
+    fixed_lines = []
+    
+    for i, line in enumerate(lines):
+        # Fix missing space after # in headings
+        if line.startswith('#') and not line.startswith('# ') and len(line) > 1:
+            # Count the # characters
+            hash_count = 0
+            for char in line:
+                if char == '#':
+                    hash_count += 1
+                else:
+                    break
+            # Add space after hashes if missing
+            if hash_count < len(line) and line[hash_count] != ' ':
+                line = '#' * hash_count + ' ' + line[hash_count:]
+        
+        # Remove trailing punctuation from headings (: ; . ! ?)
+        if line.startswith('#'):
+            line = line.rstrip(':;.!?').rstrip()
+        
+        fixed_lines.append(line)
+    
+    # Join lines back
+    content = '\n'.join(fixed_lines)
+    
+    # Fix list spacing - ensure lists are surrounded by blank lines
+    lines = content.split('\n')
+    fixed_lines = []
+    
+    for i, line in enumerate(lines):
+        # Check if current line is a list item
+        is_list_item = line.strip().startswith(('- ', '* ', '+ ')) or (line.strip() and line.strip()[0].isdigit() and '. ' in line.strip()[:5])
+        
+        # Check if previous line is a list item
+        prev_is_list = i > 0 and (lines[i-1].strip().startswith(('- ', '* ', '+ ')) or (lines[i-1].strip() and lines[i-1].strip()[0].isdigit() and '. ' in lines[i-1].strip()[:5]))
+        
+        # Check if next line is a list item
+        next_is_list = i < len(lines) - 1 and (lines[i+1].strip().startswith(('- ', '* ', '+ ')) or (lines[i+1].strip() and lines[i+1].strip()[0].isdigit() and '. ' in lines[i+1].strip()[:5]))
+        
+        # Add blank line before first list item if needed
+        if is_list_item and not prev_is_list and i > 0 and lines[i-1].strip() != '':
+            fixed_lines.append('')
+        
+        fixed_lines.append(line)
+        
+        # Add blank line after last list item if needed
+        if is_list_item and not next_is_list and i < len(lines) - 1 and lines[i+1].strip() != '':
+            fixed_lines.append('')
+    
+    content = '\n'.join(fixed_lines)
+    
+    # Ensure file ends with exactly one newline
+    content = content.rstrip('\n') + '\n'
+    
+    return content
+
+
 # -----------------------------
 # Core processing
 # -----------------------------
@@ -413,7 +474,13 @@ def convert_pdf_to_markdown(config: Config, pdf_path: Path) -> None:
         rel_pdf_link = pdf_path.name
         page_count = get_pdf_page_count(pdf_path) or total_pages
         frontmatter = build_frontmatter(pdf_filename, rel_pdf_link, lang, page_count)
-        markdown_output_path.write_text(frontmatter + md_body, encoding="utf-8")
+        final_content = frontmatter + md_body
+        
+        # Apply markdown linting fixes if enabled
+        if config.fix_markdown_lint:
+            final_content = fix_markdown_linting(final_content)
+        
+        markdown_output_path.write_text(final_content, encoding="utf-8")
 
         # Update state as completed
         state = load_processing_state(config)
@@ -447,6 +514,12 @@ def convert_pdf_to_markdown(config: Config, pdf_path: Path) -> None:
         state = load_processing_state(config)
         state[str(pdf_path)] = {"completed_pages": page_no, "total_pages": total_pages}
         save_processing_state(config, state)
+
+    # Apply markdown linting fixes if enabled (EasyOCR path)
+    if config.fix_markdown_lint:
+        content = markdown_output_path.read_text(encoding="utf-8")
+        fixed_content = fix_markdown_linting(content)
+        markdown_output_path.write_text(fixed_content, encoding="utf-8")
 
     log_message(config, f"FINISH {pdf_path}")
 
@@ -539,6 +612,7 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="mps", help="Processing device for Docling engine")
     parser.add_argument("--image-export-mode", choices=["placeholder", "referenced", "embedded"], default="placeholder", help="Image export mode for Docling engine")
     parser.add_argument("--table-extraction-mode", choices=["fast", "accurate"], default="accurate", help="Table extraction mode for Docling engine")
+    parser.add_argument("--fix-markdown-lint", action="store_true", help="Apply markdown linting fixes (remove trailing punctuation from headings, fix spacing, etc.)")
 
     args = parser.parse_args(argv)
 
@@ -565,6 +639,7 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
         docling_device=args.device,
         docling_image_mode=args.image_export_mode,
         docling_table_mode=args.table_extraction_mode,
+        fix_markdown_lint=args.fix_markdown_lint,
     )
 
 

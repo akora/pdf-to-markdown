@@ -50,6 +50,7 @@ python pdf_to_markdown.py \
   --device mps \
   --image-export-mode placeholder \
   --table-extraction-mode accurate \
+  --fix-markdown-lint \
   --inbox inbox \
   --processed processed \
   --failed failed \
@@ -60,6 +61,7 @@ python pdf_to_markdown.py \
 - **device mps**: Apple Silicon GPU acceleration path (Docling handles this internally).
 - **image-export-mode placeholder**: no image files exported (smallest Markdown output). Use `referenced` to keep images next to the Markdown.
 - **table-extraction-mode accurate**: higher quality table extraction.
+- **fix-markdown-lint**: applies post-processing fixes (removes trailing punctuation from headings, adds spaces after #, ensures proper list spacing, single trailing newline).
 - YAML frontmatter is prepended to match Obsidian usage (`title`, `source`, `detected_language`, `page_count`, `processed_at`).
 
 Docling does not require Poppler. Poppler is only needed for the EasyOCR path.
@@ -69,6 +71,7 @@ Docling does not require Poppler. Poppler is only needed for the EasyOCR path.
 ```bash
 python pdf_to_markdown.py \
   --engine easyocr \
+  --fix-markdown-lint \
   --inbox inbox \
   --processed processed \
   --failed failed \
@@ -84,6 +87,7 @@ python pdf_to_markdown.py \
   --min-conf 0.35
 ```
 
+- `--fix-markdown-lint`: applies post-processing fixes to improve Markdown quality.
 - `--resume`: append missing pages if an output `.md` already exists in `processed/` (EasyOCR only).
 - `--gpu-preference auto`: uses CUDA if available, otherwise CPU. Apple Silicon MPS is not used by EasyOCR; it will fall back to CPU.
 - `--image-only-action {skip,note}`: on low-text PDFs, default `skip` moves the PDF to `failed/` and does not create Markdown.
