@@ -1,0 +1,120 @@
+# Local Document OCR to Markdown
+
+A simple local tool to convert scanned PDF files into Obsidian-friendly Markdown files.
+
+- Inbox processing: `inbox/` -> OCR -> `texts/` markdown, then original PDF moved to `pdfs/`.
+- Language detection between English and Hungarian via a 1-page probe, enhanced with accent- and stopword-based scoring.
+- Image-only PDF detection with configurable thresholds and default skip behavior (no Markdown created, file moved and logged).
+- EasyOCR + pdf2image (Poppler) at 300 DPI.
+- Plain-text logging in `logs/run.log` and resumable processing via `--resume` and `logs/state.json`.
+
+## Prerequisites
+
+- macOS
+- Homebrew Poppler (for `pdf2image`):
+
+```bash
+brew install poppler
+```
+
+- Python 3.10+ recommended
+
+## Setup
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+If you need a specific torch build (GPU/CUDA), refer to PyTorch install instructions. On Apple Silicon, EasyOCR runs on CPU; CUDA is not available.
+
+## Directory layout
+
+- `inbox/` — place your input PDFs here
+- `pdfs/` — processed originals are moved here after success
+- `texts/` — generated Markdown files
+- `logs/` — run logs and `state.json`
+
+These will be created on first run if missing.
+
+## Usage
+
+```bash
+python ocrmd.py \
+  --inbox inbox \
+  --pdfs pdfs \
+  --texts texts \
+  --dpi 300 \
+  --workers 4 \
+  --gpu auto \
+  --resume \
+  --log logs/run.log \
+  --probe-pages 1 \
+  --image-only-action skip \
+  --min-text-chars 50 \
+  --min-boxes 3 \
+  --min-conf 0.35
+```
+
+- `--resume`: append missing pages if an output `.md` already exists.
+- `--gpu auto`: uses CUDA if available, otherwise CPU. Apple Silicon MPS is not used by EasyOCR; it will fall back to CPU.
+- `--image-only-action {skip,note}`: on low-text PDFs, default `skip` moves the PDF to `pdfs/` and does not create Markdown.
+- Thresholds used during the probe to decide image-only: `--min-text-chars`, `--min-boxes`, `--min-conf`.
+
+## Output format
+
+Each output file in `texts/` has the same basename as the PDF, with YAML frontmatter and per-page sections, for example:
+
+```markdown
+---
+title: SampleDoc
+source: [SampleDoc](../pdfs/SampleDoc.pdf)
+detected_language: en
+page_count: 3
+processed_at: 2025-08-15T07:38:06+02:00
+engine: EasyOCR/unknown
+dpi: 300
+---
+
+## Page 1
+
+...text...
+
+## Page 2
+
+...text...
+```
+
+The `source` field is a Markdown link pointing to the original PDF now located in `pdfs/`.
+
+## Language detection and accuracy
+
+- A 1-page probe runs OCR in both `en` and `hu`.
+- Scoring combines: average OCR confidence, accented-letter ratio (weight 0.2), and stopword hit rate (weight 0.3).
+- The higher score determines `detected_language` for the full run.
+- Observed accuracy: correct for our sample set except one mixed-language document (started with some English but mostly Hungarian). Mixed pages can bias the probe; adjust manually by rerunning segregated PDFs if needed.
+
+## Image-only PDFs
+
+- Considered image-only if, during the probe, either:
+  - max(chars) < `--min-text-chars` AND max(boxes) < `--min-boxes`, or
+  - max(avg_conf) < `--min-conf` AND max(stopword_rate) < 0.005.
+- Default action: `--image-only-action skip`.
+  - Logs an `IMAGE_ONLY ...` line and moves the PDF to `pdfs/`.
+  - No Markdown is produced.
+
+## Notes
+
+- If Poppler is not installed or not in PATH, you will see an error about `pdftoppm` missing.
+- Logs are appended to `logs/run.log`. A per-file state is kept in `logs/state.json` for resume support.
+
+## Testing
+
+Place a few sample PDFs in `inbox/` and run the command above. Confirm:
+
+- Language detection chooses `en` vs `hu` appropriately.
+- Markdown created in `texts/` with correct frontmatter and page sections.
+- Original PDFs moved to `pdfs/` after success.
+- Re-running with `--resume` appends missing pages when applicable.
+- Image-only PDFs are skipped (no `.md`), moved to `pdfs/`, and `IMAGE_ONLY` entries appear in `logs/run.log` alongside `PROBE`, `PAGE`, and `FINISH` lines.
