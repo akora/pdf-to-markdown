@@ -296,10 +296,243 @@ def detect_document_language(images: List, language_detection_pages: int, use_gp
 
 
 # -----------------------------
+# Date extraction
+# -----------------------------
+
+def extract_document_date(text: str) -> Optional[str]:
+    """Extract document creation date from entire document text.
+    
+    Searches for various date formats throughout the document.
+    When multiple dates are found, applies selection logic to choose the most appropriate one.
+    Returns the date in ISO format (YYYY-MM-DD) if found, None otherwise.
+    """
+    if not text or not text.strip():
+        return None
+    
+    # Use the entire document text for searching
+    search_text = text
+    
+    # Date patterns to match (ordered by preference/reliability)
+    date_patterns = [
+        # ISO format: 2024-12-31, 2024/12/31
+        r'\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b',
+        # YYYY.MM.DD format with optional trailing dot: 2016.01.25, 1976.04.02.
+        r'\b(\d{4})\.(\d{1,2})\.(\d{1,2})\.?\b',
+        # European format: 31.12.2024, 31/12/2024, 31-12-2024
+        r'\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b',
+        # DD Month YYYY format (e.g., "01 April 2011")
+        r'\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{4})\b',
+        # Month DD, YYYY format (e.g., "April 01, 2011")
+        r'\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),?\s+(\d{4})\b',
+        # DD Short month YYYY format (e.g., "01 Apr 2011")
+        r'\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s+(\d{4})\b',
+        # Short month DD YYYY format (e.g., "Apr 01 2011")
+        r'\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s+(\d{1,2}),?\s+(\d{4})\b',
+        # Hungarian month names with dots: 2001. április 25. or 2001 . április 25 .
+        r'\b(\d{4})\s*\.?\s+(január|február|március|április|május|június|július|augusztus|szeptember|október|november|december)\s+(\d{1,2})\s*\.?\b',
+        # Hungarian "hó" format: 2020 December hó 28
+        r'\b(\d{4})\s+(January|February|March|April|May|June|July|August|September|October|November|December|január|február|március|április|május|június|július|augusztus|szeptember|október|november|december)\s+hó\s+(\d{1,2})\b',
+        # Hungarian short format
+        r'\b(\d{4})\.\s+(jan|feb|már|ápr|máj|jún|júl|aug|sze|okt|nov|dec)\.?\s+(\d{1,2})\.?\b',
+    ]
+    
+    # Month name mappings
+    english_months = {
+        'january': 1, 'february': 2, 'march': 3, 'april': 4, 'may': 5, 'june': 6,
+        'july': 7, 'august': 8, 'september': 9, 'october': 10, 'november': 11, 'december': 12,
+        'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+        'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12
+    }
+    
+    hungarian_months = {
+        'január': 1, 'február': 2, 'március': 3, 'április': 4, 'május': 5, 'június': 6,
+        'július': 7, 'augusztus': 8, 'szeptember': 9, 'október': 10, 'november': 11, 'december': 12,
+        'jan': 1, 'feb': 2, 'már': 3, 'ápr': 4, 'máj': 5, 'jún': 6,
+        'júl': 7, 'aug': 8, 'sze': 9, 'okt': 10, 'nov': 11, 'dec': 12
+    }
+    
+    def validate_date(year: int, month: int, day: int) -> bool:
+        """Date validation with realistic document date range."""
+        # Realistic range for document creation dates: 1988 to current year
+        from datetime import datetime
+        current_year = datetime.now().year
+        
+        if year < 1988 or year > current_year:
+            return False
+        if month < 1 or month > 12:
+            return False
+        if day < 1 or day > 31:
+            return False
+        # Basic month-day validation
+        if month in [4, 6, 9, 11] and day > 30:
+            return False
+        if month == 2 and day > 29:
+            return False
+        return True
+    
+    def format_date(year: int, month: int, day: int) -> str:
+        """Format date as ISO string."""
+        return f"{year:04d}-{month:02d}-{day:02d}"
+    
+    # Collect all valid dates found in the document
+    found_dates = []
+    
+    # Search for dates using patterns
+    for i, pattern in enumerate(date_patterns):
+        matches = re.finditer(pattern, search_text, re.IGNORECASE)
+        
+        for match in matches:
+            try:
+                groups = match.groups()
+                year, month, day = None, None, None
+                
+                if i == 0:  # ISO format: YYYY-MM-DD
+                    year, month, day = int(groups[0]), int(groups[1]), int(groups[2])
+                elif i == 1:  # YYYY.MM.DD format
+                    year, month, day = int(groups[0]), int(groups[1]), int(groups[2])
+                elif i == 2:  # European format: DD.MM.YYYY
+                    day, month, year = int(groups[0]), int(groups[1]), int(groups[2])
+                elif i == 3:  # DD Month YYYY format (e.g., "01 April 2011")
+                    day = int(groups[0])
+                    month_name = groups[1].lower()
+                    month = english_months.get(month_name)
+                    if not month:
+                        continue
+                    year = int(groups[2])
+                elif i == 4:  # Month DD, YYYY format (e.g., "April 01, 2011")
+                    month_name = groups[0].lower()
+                    month = english_months.get(month_name)
+                    if not month:
+                        continue
+                    day, year = int(groups[1]), int(groups[2])
+                elif i == 5:  # DD Short month YYYY format (e.g., "01 Apr 2011")
+                    day = int(groups[0])
+                    month_name = groups[1].lower()
+                    month = english_months.get(month_name)
+                    if not month:
+                        continue
+                    year = int(groups[2])
+                elif i == 6:  # Short month DD YYYY format (e.g., "Apr 01 2011")
+                    month_name = groups[0].lower()
+                    month = english_months.get(month_name)
+                    if not month:
+                        continue
+                    day, year = int(groups[1]), int(groups[2])
+                elif i == 7:  # Hungarian month names with dots: 2001. április 25.
+                    year = int(groups[0])
+                    month_name = groups[1].lower()
+                    month = hungarian_months.get(month_name)
+                    if not month:
+                        continue
+                    day = int(groups[2])
+                elif i == 8:  # Hungarian "hó" format: 2020 December hó 28
+                    year = int(groups[0])
+                    month_name = groups[1].lower()
+                    # Try both English and Hungarian month mappings
+                    month = english_months.get(month_name) or hungarian_months.get(month_name)
+                    if not month:
+                        continue
+                    day = int(groups[2])
+                elif i == 9:  # Hungarian short format
+                    year = int(groups[0])
+                    month_name = groups[1].lower()
+                    month = hungarian_months.get(month_name)
+                    if not month:
+                        continue
+                    day = int(groups[2])
+                else:
+                    continue
+                
+                if validate_date(year, month, day):
+                    date_str = format_date(year, month, day)
+                    # Store date with its position in the text for selection logic
+                    found_dates.append((date_str, match.start(), match.group()))
+                    
+            except (ValueError, IndexError):
+                continue
+    
+    # Apply selection logic to choose the best date
+    return _select_best_date(found_dates, search_text)
+
+
+def _select_best_date(found_dates: List[Tuple[str, int, str]], text: str) -> Optional[str]:
+    """Select the most appropriate date from multiple found dates.
+    
+    Selection strategy:
+    1. If no dates found, return None
+    2. If only one date found, return it
+    3. If multiple dates found, prefer dates that appear near document creation keywords
+    4. Otherwise, return the earliest date found in the document
+    """
+    if not found_dates:
+        return None
+    
+    if len(found_dates) == 1:
+        return found_dates[0][0]
+    
+    # Remove duplicates while preserving order
+    unique_dates = []
+    seen_dates = set()
+    for date_str, pos, match_text in found_dates:
+        if date_str not in seen_dates:
+            unique_dates.append((date_str, pos, match_text))
+            seen_dates.add(date_str)
+    
+    if len(unique_dates) == 1:
+        return unique_dates[0][0]
+    
+    # Keywords that suggest document creation/signing dates
+    creation_keywords = [
+        'date of grant', 'grant date', 'created', 'signed', 'executed', 'dated',
+        'issue date', 'document date', 'effective date', 'agreement date',
+        'document created', 'creation date', 'grant', 'signing date',
+        'munkáltató', 'alkalmazz', 'kezdőd', 'szerződés', 'munka', 'employment',
+        'contract', 'agreement', 'dátum'
+    ]
+    
+    # Look for dates near creation keywords
+    text_lower = text.lower()
+    best_score = -1
+    best_date = None
+    
+    for date_str, pos, match_text in unique_dates:
+        score = 0
+        
+        # Check proximity to creation keywords (within 50 characters before or after)
+        for keyword in creation_keywords:
+            keyword_positions = []
+            start = 0
+            while True:
+                keyword_pos = text_lower.find(keyword, start)
+                if keyword_pos == -1:
+                    break
+                keyword_positions.append(keyword_pos)
+                start = keyword_pos + 1
+            
+            # Check if date is near any occurrence of this keyword
+            for keyword_pos in keyword_positions:
+                distance = abs(pos - keyword_pos)
+                if distance <= 50:
+                    score += 20  # High score for close proximity
+                elif distance <= 100:
+                    score += 10  # Medium score for moderate proximity
+        
+        # Small preference for dates that appear earlier in the document
+        score += (1000 - pos) / 10000  # Much smaller weight than keyword proximity
+        
+        if score > best_score:
+            best_score = score
+            best_date = date_str
+    
+    # If no date scored well with keywords, return the first unique date found
+    return best_date or unique_dates[0][0]
+
+
+# -----------------------------
 # Markdown writer
 # -----------------------------
 
-def build_frontmatter(title: str, rel_pdf_link: str, lang: str, page_count: int) -> str:
+def build_frontmatter(title: str, rel_pdf_link: str, lang: str, page_count: int, document_date: Optional[str] = None) -> str:
     ts = now_iso()
     fm = (
         "---\n"
@@ -307,9 +540,13 @@ def build_frontmatter(title: str, rel_pdf_link: str, lang: str, page_count: int)
         f"source: [{title}]({rel_pdf_link})\n"
         f"detected_language: {lang}\n"
         f"page_count: {page_count}\n"
-        f"processed_at: {ts}\n"
-        "---\n\n"
     )
+    
+    # Add document date if found
+    if document_date:
+        fm += f"document_date: {document_date}\n"
+    
+    fm += "---\n\n"
     return fm
 
 
@@ -470,10 +707,17 @@ def convert_pdf_to_markdown(config: Config, pdf_path: Path) -> None:
             docling_markdown_file = md_files[0]
             md_body = docling_markdown_file.read_text(encoding="utf-8")
 
+        # Extract document date from the content
+        document_date = extract_document_date(md_body)
+        if document_date:
+            log_message(config, f"EXTRACTED_DATE {pdf_filename} {document_date}")
+        else:
+            log_message(config, f"NO_DATE_FOUND {pdf_filename}")
+        
         # Build frontmatter and write final Markdown
         rel_pdf_link = pdf_path.name
         page_count = get_pdf_page_count(pdf_path) or total_pages
-        frontmatter = build_frontmatter(pdf_filename, rel_pdf_link, lang, page_count)
+        frontmatter = build_frontmatter(pdf_filename, rel_pdf_link, lang, page_count, document_date)
         final_content = frontmatter + md_body
         
         # Apply markdown linting fixes if enabled
@@ -493,27 +737,50 @@ def convert_pdf_to_markdown(config: Config, pdf_path: Path) -> None:
     already_pages = parse_existing_pages(markdown_output_path) if config.resume else 0
     start_page_idx = already_pages  # zero-based index to start
 
+    # Collect all text for date extraction (EasyOCR path)
+    all_text_for_date_extraction = ""
+    
     if not markdown_output_path.exists():
         # PDF and MD will live side-by-side in processed/
         rel_pdf_link = pdf_path.name  # relative link within processed/
-        frontmatter = build_frontmatter(pdf_filename, rel_pdf_link, lang, total_pages)
-        append_markdown(markdown_output_path, frontmatter)
+        # We'll build frontmatter after processing all pages to extract date
+        pass
 
     # Create reader once for chosen language
     reader = easyocr.Reader([lang], gpu=gpu_flag)
 
     # Process pages sequentially
+    page_contents = []
     for i in range(start_page_idx, total_pages):
         page_no = i + 1
         log_message(config, f"PAGE {pdf_filename} {page_no}/{total_pages}")
         res = extract_text_from_image(reader, images[i])
-        section = f"## Page {page_no}\n\n{res.text}\n\n"
-        append_markdown(markdown_output_path, section)
-
+        page_contents.append(res.text)
+        all_text_for_date_extraction += res.text + " "
+        
         # Update state
         state = load_processing_state(config)
         state[str(pdf_path)] = {"completed_pages": page_no, "total_pages": total_pages}
         save_processing_state(config, state)
+    
+    # Extract document date from all text
+    document_date = extract_document_date(all_text_for_date_extraction)
+    if document_date:
+        log_message(config, f"EXTRACTED_DATE {pdf_filename} {document_date}")
+    else:
+        log_message(config, f"NO_DATE_FOUND {pdf_filename}")
+    
+    # Write frontmatter and content
+    if not markdown_output_path.exists():
+        rel_pdf_link = pdf_path.name
+        frontmatter = build_frontmatter(pdf_filename, rel_pdf_link, lang, total_pages, document_date)
+        append_markdown(markdown_output_path, frontmatter)
+    
+    # Write page sections
+    for i, page_text in enumerate(page_contents):
+        page_no = start_page_idx + i + 1
+        section = f"## Page {page_no}\n\n{page_text}\n\n"
+        append_markdown(markdown_output_path, section)
 
     # Apply markdown linting fixes if enabled (EasyOCR path)
     if config.fix_markdown_lint:
