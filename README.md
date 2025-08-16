@@ -1,6 +1,6 @@
-# PDF to Markdown Converter
+# PDF to Markdown
 
-A simple local tool to convert PDF files into Obsidian-friendly Markdown files using EasyOCR or Docling engines.
+A simple local tool to convert PDF files into Obsidian-friendly Markdown files using EasyOCR or Docling engines with intelligent document date extraction.
 
 - Inbox processing: `inbox/` -> conversion -> `processed/` writes `.md` next to `.pdf`; on failure moves PDF to `failed/`.
 - Automatic language detection between English and Hungarian via a 1-page probe, enhanced with accent- and stopword-based scoring.
