@@ -103,7 +103,7 @@ title: SampleDoc
 source: [SampleDoc](SampleDoc.pdf)
 detected_language: en
 page_count: 3
-processed_at: 2025-08-15T07:38:06+02:00
+document_date: 2024-03-15
 ---
 
 ## Page 1
